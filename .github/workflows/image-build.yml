@@ -1,0 +1,86 @@
+name: image-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      subscription_id:
+        description: Azure subscription ID to target from the local Azure CLI session
+        default: 3b18121e-2e81-43cb-b125-2a2305000817
+        required: true
+        type: string
+      resource_group_name:
+        description: Resource group containing ACR
+        default: rg-aks-infra-lab-dev
+        required: true
+        type: string
+      acr_name:
+        description: Azure Container Registry name
+        default: joseaksinfralabdev
+        required: true
+        type: string
+      image_name:
+        description: Container image repository name
+        default: aks-hello
+        required: true
+        type: string
+      image_tag:
+        description: Primary image tag to push
+        default: dev
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  AZURE_CORE_OUTPUT: none
+
+jobs:
+  build:
+    runs-on:
+      - self-hosted
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate local Azure CLI session
+        shell: bash
+        run: |
+          set -euo pipefail
+          az version >/dev/null
+          az account show --output json >/dev/null
+          az account set --subscription "${{ inputs.subscription_id }}"
+          az account show \
+            --query "{subscriptionId:id, tenantId:tenantId, user:user.name, name:name}" \
+            --output json
+
+      - name: Build and push with ACR
+        shell: bash
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA::7}"
+          login_server="$(az acr show \
+            --name "${{ inputs.acr_name }}" \
+            --resource-group "${{ inputs.resource_group_name }}" \
+            --query loginServer \
+            -o tsv)"
+
+          echo "Building $login_server/${{ inputs.image_name }}:${{ inputs.image_tag }}"
+          az acr build \
+            --registry "${{ inputs.acr_name }}" \
+            --image "${{ inputs.image_name }}:${{ inputs.image_tag }}" \
+            --image "${{ inputs.image_name }}:$short_sha" \
+            apps/aks-hello
+
+      - name: Show image tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          az acr repository show-tags \
+            --name "${{ inputs.acr_name }}" \
+            --repository "${{ inputs.image_name }}" \
+            --orderby time_desc \
+            --top 10 \
+            --output table

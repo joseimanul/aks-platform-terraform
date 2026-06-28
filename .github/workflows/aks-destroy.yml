@@ -1,0 +1,120 @@
+name: aks-destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      subscription_id:
+        description: Azure subscription ID to target from the local Azure CLI session
+        default: 3b18121e-2e81-43cb-b125-2a2305000817
+        required: true
+        type: string
+      resource_group_name:
+        description: Resource group to delete
+        default: rg-aks-infra-lab-dev
+        required: true
+        type: string
+      cluster_name:
+        description: AKS cluster name (used to pass -var to terraform destroy)
+        default: aks-infra-lab-dev
+        required: true
+        type: string
+      acr_name:
+        description: Azure Container Registry name (used to pass -var to terraform destroy)
+        default: joseaksinfralabdev
+        required: true
+        type: string
+      dns_prefix:
+        description: DNS prefix (used to pass -var to terraform destroy)
+        default: aks-infra-lab-dev
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  AZURE_CORE_OUTPUT: none
+
+jobs:
+  destroy:
+    runs-on:
+      - self-hosted
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate local Azure CLI session
+        shell: bash
+        run: |
+          set -euo pipefail
+          az version >/dev/null
+          az account show --output json >/dev/null
+          az account set --subscription "${{ inputs.subscription_id }}"
+          az account show \
+            --query "{subscriptionId:id, tenantId:tenantId, user:user.name, name:name}" \
+            --output json
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform init
+        working-directory: infra
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform init
+
+      - name: Terraform destroy
+        working-directory: infra
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform destroy -auto-approve \
+            -var="resource_group_name=${{ inputs.resource_group_name }}" \
+            -var="cluster_name=${{ inputs.cluster_name }}" \
+            -var="acr_name=${{ inputs.acr_name }}" \
+            -var="dns_prefix=${{ inputs.dns_prefix }}" \
+            -var="ssh_public_key=placeholder-destroy-only"
+
+      - name: Delete resource group
+        shell: bash
+        run: |
+          set -euo pipefail
+          rg_name="${{ inputs.resource_group_name }}"
+          timeout_seconds=5400
+          interval_seconds=30
+          elapsed=0
+
+          if [ "$(az group exists --name "$rg_name" --output tsv)" != "true" ]; then
+            echo "Resource group does not exist: $rg_name"
+            exit 0
+          fi
+
+          echo "Starting deletion for resource group: $rg_name"
+          az group delete \
+            --name "$rg_name" \
+            --yes \
+            --no-wait \
+            --only-show-errors
+
+          while true; do
+            if [ "$(az group exists --name "$rg_name" --output tsv)" = "false" ]; then
+              echo "Deleted resource group: $rg_name"
+              exit 0
+            fi
+
+            if [ "$elapsed" -ge "$timeout_seconds" ]; then
+              echo "Timed out waiting for resource group deletion: $rg_name"
+              az group show \
+                --name "$rg_name" \
+                --query "{name:name, location:location, provisioningState:properties.provisioningState}" \
+                --output json || true
+              exit 1
+            fi
+
+            echo "Waiting for resource group deletion: $rg_name (${elapsed}s elapsed)"
+            sleep "$interval_seconds"
+            elapsed=$((elapsed + interval_seconds))
+          done

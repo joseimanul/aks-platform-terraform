@@ -1,0 +1,25 @@
+# Terraform state and working dirs
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraform.tfstate.lock.info
+
+# Secret-bearing var files (the tracked infra/envs/*.tfvars are config-only, no secrets)
+*.auto.tfvars
+secrets.tfvars
+
+# SSH keys (never commit; passed at apply time)
+*.pem
+id_rsa*
+aks*.pub
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

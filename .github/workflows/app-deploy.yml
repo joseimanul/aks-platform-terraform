@@ -1,0 +1,133 @@
+name: app-deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      subscription_id:
+        description: Azure subscription ID to target from the local Azure CLI session
+        default: 3b18121e-2e81-43cb-b125-2a2305000817
+        required: true
+        type: string
+      resource_group_name:
+        description: Resource group containing AKS and ACR
+        default: rg-aks-infra-lab-dev
+        required: true
+        type: string
+      cluster_name:
+        description: AKS cluster name
+        default: aks-infra-lab-dev
+        required: true
+        type: string
+      acr_name:
+        description: Azure Container Registry name
+        default: joseaksinfralabdev
+        required: true
+        type: string
+      namespace:
+        description: Kubernetes namespace
+        default: apps
+        required: true
+        type: string
+      release_name:
+        description: Helm release name
+        default: aks-hello
+        required: true
+        type: string
+      image_name:
+        description: Container image repository name
+        default: aks-hello
+        required: true
+        type: string
+      image_tag:
+        description: Image tag to deploy
+        default: dev
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  AZURE_CORE_OUTPUT: none
+
+jobs:
+  deploy:
+    runs-on:
+      - self-hosted
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate local Azure CLI session
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+          az version >/dev/null
+          az account show --output json >/dev/null
+          az account set --subscription "${{ inputs.subscription_id }}"
+          az account show \
+            --query "{subscriptionId:id, tenantId:tenantId, user:user.name, name:name}" \
+            --output json
+
+      - name: Ensure local Kubernetes tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v brew >/dev/null 2>&1; then
+            echo "Homebrew is required to install helm/kubectl on this self-hosted macOS runner."
+            exit 1
+          fi
+
+          if ! command -v helm >/dev/null 2>&1; then
+            brew install helm
+          fi
+
+          if ! command -v kubectl >/dev/null 2>&1; then
+            brew install kubectl
+          fi
+
+          helm version --short
+          kubectl version --client=true
+
+      - name: Connect to AKS
+        shell: bash
+        run: |
+          set -euo pipefail
+          az aks get-credentials \
+            --resource-group "${{ inputs.resource_group_name }}" \
+            --name "${{ inputs.cluster_name }}" \
+            --admin \
+            --overwrite-existing
+          kubectl get nodes -o wide
+
+      - name: Deploy with Helm
+        shell: bash
+        run: |
+          set -euo pipefail
+          login_server="$(az acr show \
+            --name "${{ inputs.acr_name }}" \
+            --resource-group "${{ inputs.resource_group_name }}" \
+            --query loginServer \
+            -o tsv)"
+          image_repository="$login_server/${{ inputs.image_name }}"
+
+          helm upgrade --install "${{ inputs.release_name }}" apps/aks-hello/chart \
+            --namespace "${{ inputs.namespace }}" \
+            --create-namespace \
+            --set fullnameOverride="${{ inputs.release_name }}" \
+            --set image.repository="$image_repository" \
+            --set-string image.tag="${{ inputs.image_tag }}" \
+            --set-string env.APP_VERSION="${{ inputs.image_tag }}"
+
+          kubectl rollout status \
+            deployment/"${{ inputs.release_name }}" \
+            --namespace "${{ inputs.namespace }}" \
+            --timeout=180s
+
+          kubectl get pods,svc \
+            --namespace "${{ inputs.namespace }}" \
+            --selector app.kubernetes.io/instance="${{ inputs.release_name }}" \
+            -o wide

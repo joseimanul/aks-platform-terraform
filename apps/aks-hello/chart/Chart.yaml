@@ -1,0 +1,6 @@
+apiVersion: v2
+name: aks-hello
+description: Minimal app chart for the AKS infrastructure lab
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

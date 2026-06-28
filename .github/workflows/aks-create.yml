@@ -1,0 +1,181 @@
+name: aks-create
+
+on:
+  workflow_dispatch:
+    inputs:
+      subscription_id:
+        description: Azure subscription ID to target from the local Azure CLI session
+        default: 3b18121e-2e81-43cb-b125-2a2305000817
+        required: true
+        type: string
+      location:
+        description: Azure region
+        default: eastus2
+        required: true
+        type: string
+      resource_group_name:
+        description: Resource group to create or update
+        default: rg-aks-infra-lab-dev
+        required: true
+        type: string
+      cluster_name:
+        description: AKS cluster name
+        default: aks-infra-lab-dev
+        required: true
+        type: string
+      acr_name:
+        description: Globally unique Azure Container Registry name
+        default: joseaksinfralabdev
+        required: true
+        type: string
+      dns_prefix:
+        description: DNS prefix for the AKS API server
+        default: aks-infra-lab-dev
+        required: true
+        type: string
+      kubernetes_version:
+        description: Leave as-is or override with a version valid in the selected region
+        default: 1.35.1
+        required: true
+        type: string
+      node_vm_size:
+        description: System node pool VM size
+        default: Standard_D4as_v7
+        required: true
+        type: string
+      node_count:
+        description: System node pool node count
+        default: "1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  AZURE_CORE_OUTPUT: none
+
+jobs:
+  create:
+    runs-on:
+      - self-hosted
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate local Azure CLI session
+        shell: bash
+        run: |
+          set -euo pipefail
+          az version >/dev/null
+          az account show --output json >/dev/null
+          az account set --subscription "${{ inputs.subscription_id }}"
+          az account show \
+            --query "{subscriptionId:id, tenantId:tenantId, user:user.name, name:name}" \
+            --output json
+
+      - name: Resolve Kubernetes version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_INPUT="${{ inputs.kubernetes_version }}"
+          if [ -z "$VERSION_INPUT" ]; then
+            VERSION_INPUT="$(az aks get-versions --location "${{ inputs.location }}" --query 'orchestrators[0].orchestratorVersion' -o tsv)"
+          fi
+          echo "KUBERNETES_VERSION=$VERSION_INPUT" >> "$GITHUB_ENV"
+          echo "Using Kubernetes version: $VERSION_INPUT"
+
+      - name: Register required resource providers
+        shell: bash
+        run: |
+          set -euo pipefail
+          for provider in Microsoft.ContainerService Microsoft.ContainerRegistry Microsoft.Compute Microsoft.Network; do
+            state="$(az provider show --namespace "$provider" --query registrationState -o tsv)"
+            echo "$provider state before create: $state"
+            if [ "$state" != "Registered" ]; then
+              az provider register --namespace "$provider" --wait --only-show-errors
+            fi
+          done
+
+      - name: Ensure resource group exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          az group create \
+            --name "${{ inputs.resource_group_name }}" \
+            --location "${{ inputs.location }}" \
+            --tags environment=dev workload=aks-infra-lab managedBy=github-actions \
+            --only-show-errors \
+            --output json
+
+      - name: Generate ephemeral SSH key
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ssh"
+          ssh-keygen -t rsa -b 4096 -f "$RUNNER_TEMP/ssh/aks-lab" -N '' -C 'aks-infra-lab'
+          echo "SSH_PUBLIC_KEY_PATH=$RUNNER_TEMP/ssh/aks-lab.pub" >> "$GITHUB_ENV"
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform init
+        working-directory: infra
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform init
+
+      - name: Terraform plan
+        working-directory: infra
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform plan \
+            -var="location=${{ inputs.location }}" \
+            -var="resource_group_name=${{ inputs.resource_group_name }}" \
+            -var="cluster_name=${{ inputs.cluster_name }}" \
+            -var="acr_name=${{ inputs.acr_name }}" \
+            -var="dns_prefix=${{ inputs.dns_prefix }}" \
+            -var="kubernetes_version=$KUBERNETES_VERSION" \
+            -var="node_vm_size=${{ inputs.node_vm_size }}" \
+            -var="node_count=${{ inputs.node_count }}" \
+            -var="ssh_public_key=$(cat "$SSH_PUBLIC_KEY_PATH")"
+
+      - name: Terraform apply
+        working-directory: infra
+        shell: bash
+        run: |
+          set -euo pipefail
+          terraform apply -auto-approve \
+            -var="location=${{ inputs.location }}" \
+            -var="resource_group_name=${{ inputs.resource_group_name }}" \
+            -var="cluster_name=${{ inputs.cluster_name }}" \
+            -var="acr_name=${{ inputs.acr_name }}" \
+            -var="dns_prefix=${{ inputs.dns_prefix }}" \
+            -var="kubernetes_version=$KUBERNETES_VERSION" \
+            -var="node_vm_size=${{ inputs.node_vm_size }}" \
+            -var="node_count=${{ inputs.node_count }}" \
+            -var="ssh_public_key=$(cat "$SSH_PUBLIC_KEY_PATH")"
+
+      - name: Show cluster summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          az aks show \
+            --resource-group "${{ inputs.resource_group_name }}" \
+            --name "${{ inputs.cluster_name }}" \
+            --query "{name:name, kubernetesVersion:kubernetesVersion, location:location, fqdn:fqdn, nodeResourceGroup:nodeResourceGroup, powerState:powerState.code}" \
+            --output json
+
+      - name: Show registry summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          az acr show \
+            --name "${{ inputs.acr_name }}" \
+            --resource-group "${{ inputs.resource_group_name }}" \
+            --query "{name:name, loginServer:loginServer, sku:sku.name, adminUserEnabled:adminUserEnabled}" \
+            --output json

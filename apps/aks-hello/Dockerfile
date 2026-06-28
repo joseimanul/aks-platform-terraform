@@ -1,0 +1,14 @@
+FROM python:3.13-alpine
+
+WORKDIR /app
+
+COPY src/server.py .
+
+ENV PORT=8080
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+EXPOSE 8080
+
+USER 65532:65532
+
+CMD ["python", "server.py"]
